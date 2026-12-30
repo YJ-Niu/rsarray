@@ -4297,7 +4297,7 @@ def _fp_divide_check(num, den, res, op='true_divide'):
     def _fp_like(x):
         d = getattr(x, '_dtype', None)
         if d is not None:
-            return d.startswith('float')
+            return str(d).startswith('float')
         if isinstance(x, bool) or isinstance(x, int):
             return False
         return isinstance(x, float)
@@ -4361,7 +4361,7 @@ def _fp_arith_check(num, oth, res, op):
         # 原逻辑逐元素 isinstance(float)：int/bool/complex 输入无触发
         d = getattr(x, '_dtype', None)
         if d is not None:
-            return d.startswith('float')
+            return str(d).startswith('float')
         if isinstance(x, bool) or isinstance(x, int):
             return False
         return isinstance(x, float)
