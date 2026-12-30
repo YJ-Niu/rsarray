@@ -5986,6 +5986,14 @@ def _scalar_dunder_ns(pybase, is_int=False):
                 return _scalarize(r)
             return r
 
+    def _scalar_getitem(self, key):
+        # 数组语义：标量支持 s[()] / s[...]（返回自身，等价 0-d 全索引）；
+        # 其余索引 → IndexError（对齐 numpy 标量行为）
+        if key is Ellipsis or (builtins.isinstance(key, tuple)
+                               and builtins.len(key) == 0):
+            return self
+        raise IndexError("invalid index to scalar variable")
+
     # 数组语义：round(np.float64(x)) 返回同类型标量（而非 Python float）
     if pybase is float:
         def _round_impl(self, ndigits=None):
@@ -6025,6 +6033,7 @@ def _scalar_dunder_ns(pybase, is_int=False):
         "__ne__": _safe_ne,
         "__gt__": lambda self, other: _cmp(self, other, _operator.gt),
         "__ge__": lambda self, other: _cmp(self, other, _operator.ge),
+        "__getitem__": _scalar_getitem,
         "__hash__": lambda self: builtins.hash(pybase(self)),
     }
     if is_int:
@@ -10472,11 +10481,22 @@ def fromfile(file, dtype=None, count=-1, sep='', offset=0, *, like=None):
     （-1 表示读到结尾）。
     """
     import os as _os
+    _skip_consumed = False
     if isinstance(file, (str, bytes, _os.PathLike)):
         with open(file, 'rb') as f:
             raw = f.read()
     elif hasattr(file, 'read'):
-        raw = file.read()
+        if count >= 0:
+            # numpy 语义：从当前流位置精确读取所需字节，不得多读——
+            # FortranFile 等对文件位置敏感的调用方依赖精确消费
+            # （读到 EOF 会让后续读取错过记录尾）。
+            _elem_ft = _dtype_itemsize(dtype)
+            if offset:
+                file.read(offset * _elem_ft)
+            raw = file.read(count * _elem_ft)
+            _skip_consumed = True
+        else:
+            raw = file.read()
     else:
         raise TypeError("file must be a filename or a file-like object")
     if sep != '':
@@ -10485,7 +10505,7 @@ def fromfile(file, dtype=None, count=-1, sep='', offset=0, *, like=None):
             raw = raw.decode('utf-8', 'surrogateescape')
         return _extra_module.fromstring(raw, dtype=dtype, count=count, sep=sep)
     elem_size = _dtype_itemsize(dtype)
-    skip = offset * elem_size
+    skip = 0 if _skip_consumed else offset * elem_size
     nbytes = count * elem_size if count >= 0 else None
     if skip:
         raw = raw[skip:]
@@ -10669,6 +10689,10 @@ class _IndexExpression:
         for k in item:
             if isinstance(k, slice):
                 arraylets.append(_ie_fill_slice(k))
+            elif isinstance(k, tuple):
+                # ndarray 的 tuple 首参按 shape 解释（np.ndarray 语义）；
+                # r_/c_ 的 item 元素是数据序列，先转 list 再构造
+                arraylets.append(ndarray(builtins.list(k)))
             else:
                 arraylets.append(ndarray(k))
         if not arraylets:

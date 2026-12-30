@@ -878,7 +878,7 @@ def setdiff1d(ar1, ar2, assume_unique=False):
         out.append(v)
     if not out:
         return npmod.array([], dtype=_adtype)
-    if all(isinstance(v, str) for v in out):
+    if builtin_all(isinstance(v, str) for v in out):
         # str 走隐式构造：显式 dtype='string_' 会按 bytes 存储（tolist 变 b'..'）
         return npmod.array(out)
     return npmod.array(out, dtype=_adtype)
