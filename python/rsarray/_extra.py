@@ -878,7 +878,7 @@ def setdiff1d(ar1, ar2, assume_unique=False):
         out.append(v)
     if not out:
         return npmod.array([], dtype=_adtype)
-    if all(isinstance(v, str) for v in out):
+    if builtin_all(isinstance(v, str) for v in out):
         # str 走隐式构造：显式 dtype='string_' 会按 bytes 存储（tolist 变 b'..'）
         return npmod.array(out)
     return npmod.array(out, dtype=_adtype)
@@ -1193,19 +1193,56 @@ def conjugate(x):
 conj = conjugate
 
 
-def angle(z, deg=False):
-    """返回复数的相位角。"""
+def _cangle(z, deg=False):
+    """复数输入的统一相位角计算：Rust 向量化快路径 + Python 回退。
+
+    输入已是复数语义（complex 标量 / complex dtype ndarray / 含 complex
+    元素的 list / 带 _array 的 Series 代理）。快路径走 Rust imag/real/
+    arctan2（C 循环，语义与 math.atan2 一致，含 inf/nan 特殊值），
+    非 1-D 或快路径失败时回退 Python 逐元素（保留嵌套形状）。
+    """
     np = _np()
     factor = 180.0 / _math.pi if deg else 1.0
     if isinstance(z, complex):
         return np.array([_math.atan2(z.imag, z.real) * factor])
-    if iscomplexobj(z):
+    raw = getattr(z, "_array", None)
+    # ndarray（复数 dtype 或 _complex_data 路径）
+    if raw is not None and not isinstance(z, (list, tuple)):
         cdata = getattr(z, "_complex_data", None)
         if cdata is not None:
             return np.array([_math.atan2(v.imag, v.real) * factor for v in cdata])
+        try:
+            if getattr(raw, "is_complex", False) and z.ndim <= 1:
+                res = _core.arctan2(raw.imag, raw.real)
+                out = np.array(res.tolist())
+                return out * factor if deg else out
+        except Exception:
+            pass
         return np.array(_map_nested(
             lambda v: _math.atan2(complex(v).imag, complex(v).real) * factor,
             z.tolist()))
+    # list / tuple / 其他可迭代：Python 逐元素（嵌套展平后一维返回）
+    return np.array([_math.atan2(complex(v).imag, complex(v).real) * factor
+                     for v in _flat(z)])
+
+
+def angle(z, deg=False):
+    """返回复数的相位角。"""
+    if isinstance(z, complex):
+        return _cangle(z, deg)
+    if iscomplexobj(z):
+        return _cangle(z, deg)
+    # 代理对象（如 veloxframe Series）：dtype 非复数但底层数组可能是
+    # （object 列字符串复数），尝试经 _array 解析
+    if hasattr(z, "_array") and not isinstance(z, (list, tuple)):
+        try:
+            arr = z._array
+        except Exception:
+            arr = None
+        if arr is not None and iscomplexobj(arr):
+            return _cangle(arr, deg)
+    np = _np()
+    factor = 180.0 / _math.pi if deg else 1.0
     return np.array([_math.atan2(0.0, v) * factor for v in _flat(z)])
 
 
@@ -4260,7 +4297,7 @@ def _fp_divide_check(num, den, res, op='true_divide'):
     def _fp_like(x):
         d = getattr(x, '_dtype', None)
         if d is not None:
-            return d.startswith('float')
+            return str(d).startswith('float')
         if isinstance(x, bool) or isinstance(x, int):
             return False
         return isinstance(x, float)
@@ -4324,7 +4361,7 @@ def _fp_arith_check(num, oth, res, op):
         # 原逻辑逐元素 isinstance(float)：int/bool/complex 输入无触发
         d = getattr(x, '_dtype', None)
         if d is not None:
-            return d.startswith('float')
+            return str(d).startswith('float')
         if isinstance(x, bool) or isinstance(x, int):
             return False
         return isinstance(x, float)

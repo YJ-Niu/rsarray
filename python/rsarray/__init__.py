@@ -269,7 +269,7 @@ _sys.modules['rsarray'] = _current_module
 _sys.modules['rsarray.__init__'] = _current_module
 _current_module.__name__ = 'rsarray'
 
-__version__ = "1.2.11"
+__version__ = "1.2.12"
 
 # 捕获内建函数别名：_extra 挂载会向本模块 globals 注入同名的 rsarray 函数
 # （all/any/round），会遮蔽内建函数。以下别名保证本文件内部逻辑始终使用内建实现。
@@ -1202,10 +1202,9 @@ class ndarray:
                     return _cls_0(_v_0)
                 except Exception:
                     return _v_0
-            # 数组语义：N-d (N>=1) 数组空元组索引 → IndexError
-            raise IndexError(
-                "too many indices for array: array is %d-dimensional, "
-                "but 0 were indexed" % self.ndim)
+            # 数组语义：N-d (N>=1) 数组空元组索引 → 返回整个数组（numpy
+            # 语义 a[()] 等价于 a 的全视图，仅 0-d 时才返回标量）
+            return self
         # 数组语义：Ellipsis 展开为全切片（Rust 不支持 ... 索引）。
         # 注意必须用身份检查（`is`）：`in` 会触发 ndarray.__eq__ 崩溃。
         if key is Ellipsis:
@@ -1667,8 +1666,26 @@ class ndarray:
             return
         # 数组语义：0-d 数组只允许 ()/... 索引；任何带索引的 key →
         # IndexError（若放任到达 Rust setitem，越界会 panic abort 整个进程）。
+        # 例外：布尔标量/0-d 布尔数组 key 走掩码语义（numpy 在 0-d 数组上
+        # a[True] = v 等价整体赋值，a[False] = v 为空选择 no-op）。
         if self.shape == ():
             _k0 = key if isinstance(key, tuple) else (key,)
+            _bmask_0 = None
+            if len(_k0) == 1:
+                _bk = _k0[0]
+                if builtins.isinstance(_bk, builtins.bool) \
+                        or (builtins.isinstance(_bk, bool_) and not _is_ndarray(_bk)):
+                    _bmask_0 = builtins.bool(_bk)
+                elif _is_ndarray(_bk) and str(getattr(_bk, '_dtype', '')) == 'bool' \
+                        and getattr(_bk, 'ndim', 0) == 0:
+                    _bmask_0 = builtins.bool(_bk.item())
+            if _bmask_0 is not None:
+                if _bmask_0:
+                    _fill_0 = getattr(_ndarray_methods(), 'fill', None)
+                    if _fill_0 is not None:
+                        _fill_0(self, value)
+                    return
+                return  # False 掩码：空选择，无操作
             _n0 = 0
             for _k in _k0:
                 if _k is not Ellipsis and _k is not None:
@@ -1830,6 +1847,47 @@ class ndarray:
                     else:
                         new_key.append(k)
                 key = tuple(new_key)
+        # 数组语义：布尔标量索引（Python bool / np.bool_ / 0-d bool 数组）
+        # 按掩码语义在该轴位置新增一个轴——True → 全选（等价 slice(None)），
+        # False → 空选择（整次赋值 no-op）。发生在维度计数之前：这样
+        # a[True, :] 在 1-d 数组上合法（numpy 语义）。
+        if isinstance(key, (builtins.bool, bool_)) or \
+                (_is_ndarray(key) and str(getattr(key, '_dtype', '')) == 'bool'
+                 and getattr(key, 'ndim', 0) == 0):
+            if builtins.bool(key if not _is_ndarray(key) else key.item()):
+                key = slice(None)
+            else:
+                return
+        elif isinstance(key, tuple):
+            _sm_false = False
+            _sm_key = []
+            _sm_true_n = 0
+            for _k in key:
+                _sm_b = None
+                if builtins.isinstance(_k, builtins.bool):
+                    _sm_b = _k
+                elif builtins.isinstance(_k, bool_) and not _is_ndarray(_k):
+                    _sm_b = builtins.bool(_k)
+                elif _is_ndarray(_k) and str(getattr(_k, '_dtype', '')) == 'bool' \
+                        and getattr(_k, 'ndim', 0) == 0:
+                    _sm_b = builtins.bool(_k.item())
+                if _sm_b is None:
+                    _sm_key.append(_k)
+                elif _sm_b:
+                    _sm_key.append(slice(None))
+                    _sm_true_n += 1
+                else:
+                    _sm_false = True
+            if _sm_false:
+                return  # 空选择：no-op
+            # numpy 语义：前导布尔标量 True 等价 np.newaxis（新增长度 1 的
+            # 轴），赋值会广播写透原轴 → 若键长度超出数组维度，丢弃前导
+            # True 派生的全选轴（等价于 a[True, ...] ≡ a[...] 的赋值目标）。
+            while len(_sm_key) > self.ndim and _sm_true_n \
+                    and _sm_key and _sm_key[0] == slice(None):
+                _sm_key.pop(0)
+                _sm_true_n -= 1
+            key = tuple(_sm_key)
         # 索引维度过多：数组语义 IndexError（Rust 花式路径对 len(key) > ndim 会 panic）
         if isinstance(key, tuple) and len(key) > self.ndim:
             raise IndexError(
@@ -3063,6 +3121,11 @@ class ndarray:
         bytes(np.array(567.)) 误得 567 字节）。
         """
         if self.ndim == 0:
+            # 整型/bool dtype 先按 dtype 判断：底层 f64 存储让 item() 对
+            # 整型数组也返回 float，不能仅凭 Python 值类型判定。
+            _d = str(getattr(self, '_dtype', ''))
+            if _d.startswith(('int', 'uint', 'bool')):
+                return int(self.item())
             val = self.item()
             if isinstance(val, float) or isinstance(val, builtins.complex):
                 raise TypeError(
@@ -5923,6 +5986,14 @@ def _scalar_dunder_ns(pybase, is_int=False):
                 return _scalarize(r)
             return r
 
+    def _scalar_getitem(self, key):
+        # 数组语义：标量支持 s[()] / s[...]（返回自身，等价 0-d 全索引）；
+        # 其余索引 → IndexError（对齐 numpy 标量行为）
+        if key is Ellipsis or (builtins.isinstance(key, tuple)
+                               and builtins.len(key) == 0):
+            return self
+        raise IndexError("invalid index to scalar variable")
+
     # 数组语义：round(np.float64(x)) 返回同类型标量（而非 Python float）
     if pybase is float:
         def _round_impl(self, ndigits=None):
@@ -5962,6 +6033,7 @@ def _scalar_dunder_ns(pybase, is_int=False):
         "__ne__": _safe_ne,
         "__gt__": lambda self, other: _cmp(self, other, _operator.gt),
         "__ge__": lambda self, other: _cmp(self, other, _operator.ge),
+        "__getitem__": _scalar_getitem,
         "__hash__": lambda self: builtins.hash(pybase(self)),
     }
     if is_int:
@@ -8075,7 +8147,7 @@ def _fp_check_sub_invalid(a, other, res):
     实数数组/float 标量走 Rust 快速路径（同 fp_arith_check_core，
     subtract 分支）；int/bool/complex 输入原语义无触发直接返回。"""
     d = getattr(a, '_dtype', None)
-    if d is not None and not d.startswith('float'):
+    if d is not None and not str(d).startswith('float'):
         return
     try:
         _, inv, _ = np.fp_arith_check_core(
@@ -10409,11 +10481,22 @@ def fromfile(file, dtype=None, count=-1, sep='', offset=0, *, like=None):
     （-1 表示读到结尾）。
     """
     import os as _os
+    _skip_consumed = False
     if isinstance(file, (str, bytes, _os.PathLike)):
         with open(file, 'rb') as f:
             raw = f.read()
     elif hasattr(file, 'read'):
-        raw = file.read()
+        if count >= 0:
+            # numpy 语义：从当前流位置精确读取所需字节，不得多读——
+            # FortranFile 等对文件位置敏感的调用方依赖精确消费
+            # （读到 EOF 会让后续读取错过记录尾）。
+            _elem_ft = _dtype_itemsize(dtype)
+            if offset:
+                file.read(offset * _elem_ft)
+            raw = file.read(count * _elem_ft)
+            _skip_consumed = True
+        else:
+            raw = file.read()
     else:
         raise TypeError("file must be a filename or a file-like object")
     if sep != '':
@@ -10422,7 +10505,7 @@ def fromfile(file, dtype=None, count=-1, sep='', offset=0, *, like=None):
             raw = raw.decode('utf-8', 'surrogateescape')
         return _extra_module.fromstring(raw, dtype=dtype, count=count, sep=sep)
     elem_size = _dtype_itemsize(dtype)
-    skip = offset * elem_size
+    skip = 0 if _skip_consumed else offset * elem_size
     nbytes = count * elem_size if count >= 0 else None
     if skip:
         raw = raw[skip:]
@@ -10606,6 +10689,10 @@ class _IndexExpression:
         for k in item:
             if isinstance(k, slice):
                 arraylets.append(_ie_fill_slice(k))
+            elif isinstance(k, tuple):
+                # ndarray 的 tuple 首参按 shape 解释（np.ndarray 语义）；
+                # r_/c_ 的 item 元素是数据序列，先转 list 再构造
+                arraylets.append(ndarray(builtins.list(k)))
             else:
                 arraylets.append(ndarray(k))
         if not arraylets:
