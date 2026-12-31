@@ -284,7 +284,33 @@ def _eig_general(mat, arr=None):
         tr = a + d
         det = a * d - b * c
         import cmath
-        disc = cmath.sqrt(tr * tr - 4.0 * det)
+        disc_val = tr * tr - 4.0 * det
+        # numpy 语义对齐（2026-12-31——transforms-hist.py 实证）：实矩阵且
+        # 判别式 ≥ 0 → 实根实特征向量（此前恒 cmath.sqrt → (x+0j) 复数传播，
+        # 下游 plot 的 py_to_vec_f64 拒复数 ValueError）。
+        _is_real = all(
+            isinstance(v, (int, float)) and not isinstance(v, bool)
+            for v in (a, b, c, d))
+        if _is_real and disc_val >= 0.0:
+            import math as _math
+            disc = _math.sqrt(disc_val)
+            evals = [(tr + disc) / 2.0, (tr - disc) / 2.0]
+            evecs = [[0.0, 0.0], [0.0, 0.0]]
+            for idx, lam in enumerate(evals):
+                if abs(b) > 1e-12 or abs(lam - a) > 1e-12:
+                    v0, v1 = b, lam - a
+                else:
+                    v0, v1 = lam - d, c
+                norm = v0 * v0 + v1 * v1
+                if norm < 1e-24:
+                    evecs[0][idx] = 1.0
+                    evecs[1][idx] = 0.0
+                else:
+                    norm = _math.sqrt(norm)
+                    evecs[0][idx] = v0 / norm
+                    evecs[1][idx] = v1 / norm
+            return evals, evecs
+        disc = cmath.sqrt(disc_val)
         evals = [(tr + disc) / 2.0, (tr - disc) / 2.0]
         evecs = [[0.0, 0.0], [0.0, 0.0]]
         for idx, lam in enumerate(evals):
@@ -384,6 +410,21 @@ def _eig_one(mat):
         except Exception:
             pass
     return _eig_general(m, mat)
+
+
+def _all_real(val):
+    """嵌套 list/标量是否全为实数（虚部 ≈0 或纯实型）——eig dtype 决策用
+    （2026-12-31 numpy 语义对齐）。"""
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return True
+    if isinstance(val, complex):
+        return abs(val.imag) < 1e-12
+    if isinstance(val, (list, tuple)):
+        return all(_all_real(v) for v in val)
+    # ndarray 等：tolist 后递归
+    if hasattr(val, 'tolist'):
+        return _all_real(val.tolist())
+    return False
 
 
 def _gauss_jordan_solve(mat, b):
@@ -1575,14 +1616,14 @@ class linalg_module:
         if len(shape) < 2 or shape[-2] != shape[-1]:
             raise LinAlgError(
                 "eig: last 2 dimensions of the array must be square")
-        # —eig 输出恒为复数 dtype（实数输入 → 对应复数）
+        # dtype 决策（2026-12-31 numpy 语义对齐——transforms-hist.py 实证）：
+        # 此前恒复数（f32→c64、f64/int→c128）；numpy 对实矩阵返回实 dtype
+        # （实特征值实向量——对称矩阵尤其），复数传播使下游 plot 的
+        # py_to_vec_f64 拒复数 ValueError。现：实输入 → 结果全实数（虚部 ≈0）
+        # 时输出对应实 dtype（f32→f32、f64/int→f64），含复数根才升复数。
         dt = getattr(a, '_dtype', 'float64')
-        if dt.startswith('complex'):
-            res_dt = dt
-        elif dt == 'float32':
-            res_dt = 'complex64'
-        else:
-            res_dt = 'complex128'
+        _real_in = not dt.startswith('complex')
+        _real_out_dt = ('float32' if dt == 'float32' else 'float64')
 
         def _as_result(arr):
             # eigenvectors 保留 a 的 ndarray 子类（数组语义）
@@ -1599,6 +1640,11 @@ class linalg_module:
             return EigResult(_as_result(ev), _as_result(ec))
         if len(shape) == 2:
             ev, ec = _eig_one(a)
+            if _real_in and _all_real(ev) and _all_real(ec):
+                return EigResult(_as_result(ndarray(ev).astype(_real_out_dt)),
+                                 _as_result(ndarray(ec).astype(_real_out_dt)))
+            res_dt = dt if dt.startswith('complex') else (
+                'complex64' if dt == 'float32' else 'complex128')
             return EigResult(_as_result(ndarray(ev).astype(res_dt)),
                              _as_result(ndarray(ec).astype(res_dt)))
         eval_list = []
@@ -1607,7 +1653,13 @@ class linalg_module:
             ev, ec = _eig_one(sub)
             eval_list.append(ev)
             evec_list.append(ec)
+        if _real_in and _all_real(eval_list) and _all_real(evec_list):
+            ev = ndarray(eval_list).reshape(lead + (n,)).astype(_real_out_dt)
+            ec = ndarray(evec_list).reshape(lead + (n, n)).astype(_real_out_dt)
+            return EigResult(_as_result(ev), _as_result(ec))
         # 空 lead（(0,1,1) 等）时嵌套 list 为空，用 reshape 补回 lead 维
+        res_dt = dt if dt.startswith('complex') else (
+            'complex64' if dt == 'float32' else 'complex128')
         ev = ndarray(eval_list).reshape(lead + (n,)).astype(res_dt)
         ec = ndarray(evec_list).reshape(lead + (n, n)).astype(res_dt)
         return EigResult(_as_result(ev), _as_result(ec))
