@@ -1186,8 +1186,9 @@ class _RandomStateWrapper:
         import math
         if name == 'uniform':
             low, high = float(params[0]), float(params[1])
-            if not (low < high):
-                raise ValueError("high <= low")
+            # numpy 语义（2.5.4 实测）：low > high 时结果落在 [high, low]
+            # 区间（区间反转），low == high 返回 low——无 ValueError。
+            # 此前 ValueError("high <= low") 与 numpy 不一致（anatomy.py 实证）。
             if not math.isfinite(high - low):
                 raise OverflowError("uniform range overflows float64")
 

@@ -128,8 +128,10 @@ class Samplers:
         return loc + scale * self._n()
 
     def uniform(self, low=0.0, high=1.0):
-        if not (low < high):
-            raise ValueError("high <= low")
+        # （low + (high-low)*U 数学上天然支持负区间，无警告无报错）；
+        # low == high 返回 low。此前 ValueError("high <= low") 与 numpy
+        # 不一致（anatomy.py 实证：Y1≈[3,4] > Y2≈[0.5,1.5] 全区间反转场景
+        # 直接抛错）。仅保留 NaN 溢出防护（isfinite 检查对反转区间同样成立）。
         if not math.isfinite(high - low):
             raise OverflowError("uniform range overflows float64")
         return low + (high - low) * self._u()
