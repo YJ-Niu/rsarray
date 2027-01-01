@@ -3292,6 +3292,15 @@ class ndarray:
             return complex(val)
         raise TypeError(f"only 0-dimensional arrays can be converted to scalars, got {self.ndim}D")
 
+    # numbers.Real 虚注册（transforms-hist 实证：rotation = 180 * arctan2(...)
+    # / pi 为 0-d ndarray——真 mpl 3.11.2 text.py:1401 set_rotation 的
+    # isinstance(s, numbers.Real) 检查失败致 "rotation must be 'vertical',
+    # 'horizontal' or a number" ValueError）。numpy 0-d 数组/标量是
+    # numbers.Real 实例（np.float64(2.5) isinstance Real == True）；rsarray
+    # 0-d ndarray 对齐语义：float 0-d → Real，int/bool 0-d → Integer，
+    # complex 0-d → Complex。__float__/__int__/__complex__/__index__ 已备，
+    # 注册即获得完整数值协议消费面（isinstance 判定/数值比较/math 函数）。
+
     def take(self, indices, axis=None, out=None, mode='raise'):
         """根据索引取元素（兼容：mode=raise/clip/wrap）。"""
         return _ndarray_methods().take(self, indices, axis, mode=mode, out=out)
