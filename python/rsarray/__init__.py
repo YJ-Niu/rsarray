@@ -1838,12 +1838,12 @@ class ndarray:
                                     f"shape ({builtins.len(_v_flat)},) into "
                                     f"shape ({_n_sel},)")
                         _w = list(self._array.tolist())
-                        _wi = 0
+                        _vi = 0  # index into _v_flat (value array)
                         for _bi, _bv in builtins.enumerate(_sel_rows):
                             if _bv:
-                                _w[_wi] = _cast_setitem_value(
-                                    _v_flat[_wi], self._dtype)
-                                _wi += 1
+                                _w[_bi] = _cast_setitem_value(
+                                    _v_flat[_vi], self._dtype)
+                                _vi += 1
                         _new = ndarray(_w, _dtype=self._dtype)
                         if hasattr(_new, '_array'):
                             self._array = _new._array
@@ -1853,12 +1853,21 @@ class ndarray:
                         for _d in self.shape[1:]:
                             _inner *= _d
                         _v_flat = _flatten_vals(_v_nest)
-                        if builtins.len(_v_flat) == _inner:
-                            _row_vals = _v_flat
-                        elif builtins.len(_v_flat) == 1:
+                        _vlen = builtins.len(_v_flat)
+                        # Broadcast value to (n_selected, _inner):
+                        #   - scalar (len 1) → repeat to fill one row, then all rows
+                        #   - one row (len == _inner) → repeat same row for all selected
+                        #   - periodic repeat of shorter pattern → tile to one row, then all rows
+                        #   - exactly (n_selected, _inner) flattened → slice per row
+                        if _vlen == 1:
                             _row_vals = _v_flat * _inner
-                        elif _inner % builtins.len(_v_flat) == 0:
-                            _row_vals = _v_flat * (_inner // builtins.len(_v_flat))
+                        elif _vlen == _inner:
+                            _row_vals = _v_flat  # same row for every selected row
+                        elif _inner % _vlen == 0:
+                            _row_vals = _v_flat * (_inner // _vlen)  # tile to one row
+                        elif _vlen == _n_sel * _inner:
+                            # Multi-row value: build per-row slices below
+                            _row_vals = None
                         else:
                             raise ValueError(
                                 "could not broadcast input array into shape "
@@ -1867,8 +1876,13 @@ class ndarray:
                         _wi = 0
                         for _bi, _bv in builtins.enumerate(_sel_rows):
                             if _bv and _wi < builtins.len(_wr):
-                                _wr[_wi] = [
-                                    _cast_setitem_value(_row_vals[_ii], self._dtype)
+                                if _row_vals is not None:
+                                    _vals = _row_vals
+                                else:
+                                    _start = _wi * _inner
+                                    _vals = _v_flat[_start:_start + _inner]
+                                _wr[_bi] = [
+                                    _cast_setitem_value(_vals[_ii], self._dtype)
                                     for _ii in builtins.range(_inner)]
                                 _wi += 1
                         _new = ndarray(_wr, _dtype=self._dtype)
