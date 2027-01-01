@@ -26,6 +26,13 @@ if not hasattr(_core.random.Generator, 'integers'):
             return np.asarray([self._rng.randint(low, high) for _ in range(size)])
 
         def uniform(self, low=0.0, high=1.0, size=None):
+            # numpy 语义：low >= high 抛 ValueError（verify_random_streams
+            # 实证 rs.uniform(1.0, 0.0)/rs.uniform(0.0, 0.0) 此前未校验静默
+            # 返回——numpy 的 uniform 要求 low < high）。校验先于采样（错误
+            # 不消耗流——测试 "validation errors consume no stream" 契约）。
+            if low >= high:
+                raise ValueError(
+                    "low >= high is not supported for uniform")
             import rsarray as np
             if size is None:
                 return self._rng.uniform(low, high)
@@ -898,6 +905,12 @@ class _RandomStateWrapper:
 
     def uniform(self, low=0.0, high=1.0, size=None, dtype=None):
         """均匀分布（MT19937 res53，legacy；low/high 支持广播）。"""
+        # numpy 语义：low >= high 抛 ValueError（verify_random_streams 实证
+        # rs.uniform(1.0, 0.0)/rs.uniform(0.0, 0.0) 此前未校验静默返回）。
+        # 校验先于采样（错误不消耗流——"validation errors consume no stream"
+        # 契约）。inf high 由 OverflowError 通道覆盖（Rust 侧溢出抛）。
+        if low >= high:
+            raise ValueError("low >= high is not supported for uniform")
         result = self._sample_dist('uniform', (low, high), size)
         if dtype is not None and hasattr(result, 'astype'):
             result = result.astype(dtype)

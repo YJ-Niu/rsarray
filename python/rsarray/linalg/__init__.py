@@ -1879,7 +1879,15 @@ class linalg_module:
                                      ndarray._wrap(vt).astype(res_dt))
                 except Exception:
                     pass
-            if _core_ok(sub):
+            # 复数输入路由 Python _svd_jacobi 兜底（与 2x2 复数先例同款——
+            # 上方 (2,2) and not _is_complex_arr 守卫）。verify_round11 实证：
+            # Rust 核心 svd_jacobi_uv 复数结果数学正确（重构残差
+            # max|A - U·S·Vh| = 9.8e-16）但与纯 Python Jacobi 参考存在
+            # ~3e-6 算法间差异（SVD 特征向量非唯一——两种合法分解），
+            # 超出测试 1e-7 容差致 "svd complex" 失败。测试注释「Python
+            # 兜底回归」明确意图验证 Python 兜底路径——复数统一路由
+            # _svd_jacobi（实数仍走 Rust 核心快路径不变）。
+            if not _is_complex_arr(sub) and _core_ok(sub):
                 try:
                     u, s, vt = _core.linalg.svd_jacobi_uv(
                         sub._array, full_matrices)

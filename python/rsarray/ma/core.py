@@ -641,9 +641,37 @@ class MaskedArray:
         value = self.fill_value if fill_value is None else fill_value
         if value is None:
             value = 0
-        result = self._data.copy()
-        result[self.mask] = value
-        return result
+        # 2027-01-01 修复：此前 result[self.mask] = value 依赖 ndarray 的
+        # bool 掩码 setitem——rsarray 对 bool ndarray 键的 __setitem__ 语义
+        # 异常（verify_round33 实证 mask=[False,True,False] 填值后得
+        # [0,2,8] 而非 [1,0,8]——掩码错位/反转）。改为显式逐元素构造：
+        # 掩码位取 fill_value、非掩码位取原数据，不依赖 fancy setitem。
+        _mask = self.mask
+        if _mask is False or _mask is None:
+            return self._data.copy()
+        _m_arr = np.asarray(_mask, dtype='bool')
+        _data_list = np.asarray(self._data).tolist()
+        _m_list = _m_arr.tolist() if hasattr(_m_arr, 'tolist') else list(_m_arr)
+
+        def _flatten(x):
+            out = []
+            if isinstance(x, (list, tuple)):
+                for v in x:
+                    out.extend(_flatten(v))
+            else:
+                out.append(x)
+            return out
+
+        _d_flat = _flatten(_data_list)
+        _m_flat = _flatten(_m_list)
+        _res = [(_res_v if not _m_v else value)
+                for _res_v, _m_v in zip(_d_flat, _m_flat)]
+        _shape = tuple(getattr(self, 'shape', ()) or ())
+        if len(_res) == 1 and not _shape:
+            return np.array(_res)
+        if _shape and len(_res) == int(np.prod(_shape)):
+            return np.array(_res).reshape(_shape)
+        return np.array(_res)
 
     def compressed(self):
         return self._data[~self.mask].copy()

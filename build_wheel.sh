@@ -178,6 +178,32 @@ if [[ -n "$WHEEL" && -f "$WHEEL" ]]; then
     fi
     echo "Installed into .venv successfully."
     INSTALLED=1
+    # ---- 源码树 num_core.so 版本同步 ----
+    # tests/ 下 34 个 verify_*.py 自带 sys.path.insert(0, 'python')，且下方
+    # 全量测试循环对 verify_* 设 PYTHONPATH=python——源码树 python/rsarray/
+    # 包（maturin python-source）恒优先于已安装 wheel。但源码树只有旧 ABI
+    # 的 num_core.so（如 cpython-313，历史 maturin 残留），当前 venv 是
+    # cpython-314 时 import rsarray.num_core 失败（ModuleNotFoundError）→
+    # --test all 全量报告全红。此处把刚构建（版本匹配当前解释器）的 .so 从
+    # 已安装 wheel 同步进源码树，保证源码树包完整可导入。仅同步与当前
+    # 解释器 EXT_SUFFIX 匹配的 .so；陈旧 ABI 的先移除避免误导。
+    _EXT_SUFF=$("$VENV_PY" -c "import sysconfig; print(sysconfig.get_config_var('EXT_SUFFIX') or '')" 2>/dev/null || true)
+    if [[ -n "$_EXT_SUFF" ]]; then
+      _SRC_PKG="python/rsarray"
+      # 移除源码树中 ABI 不匹配的旧 num_core.so（保留当前匹配的）
+      for _oldso in $(ls "$_SRC_PKG"/num_core*.so 2>/dev/null); do
+        [[ "$_oldso" == *"$_EXT_SUFF" ]] || rm -f "$_oldso"
+      done
+      # 从已安装 wheel 复制当前 ABI 的 num_core.so 进源码树（若缺失或不匹配）
+      _INSTALLED_SO=$("$VENV_PY" -c "import rsarray.num_core as _nc; print(_nc.__file__)" 2>/dev/null || true)
+      if [[ -n "$_INSTALLED_SO" && -f "$_INSTALLED_SO" ]]; then
+        _DEST_SO="$_SRC_PKG/$(basename "$_INSTALLED_SO")"
+        if [[ ! -f "$_DEST_SO" || "$_INSTALLED_SO" != "$_DEST_SO" ]]; then
+          cp "$_INSTALLED_SO" "$_DEST_SO"
+          echo "  -> synced num_core$(basename "$_INSTALLED_SO" | sed 's/^num_core//') into source tree (python-source completeness)"
+        fi
+      fi
+    fi
   else
     echo "Warning: .venv not found; skip install. Wheels available in $OUT_DIR" >&2
   fi
