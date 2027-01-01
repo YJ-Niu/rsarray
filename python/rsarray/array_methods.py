@@ -580,8 +580,38 @@ class NdArrayMethods:
     
     @staticmethod
     def squeeze(arr, axis=None):
-        """移除长度为1的轴（视图：标记 base 供 flags.OWNDATA 判定）。"""
-        result = arr._array.squeeze()
+        """移除长度为1的轴（视图：标记 base 供 flags.OWNDATA 判定）。
+
+        Rust into_shape_with_order 对非连续布局（dstack/转置产物——escher.py
+        实证 np.dstack([...]).squeeze() 报 ShapeError/IncompatibleLayout）
+        失败；兜底：np.array(arr) 复制为连续缓冲后重试（值语义等价——
+        squeeze 视图语义在兜底路径降级为复制，记录为子集限制）。"""
+        try:
+            result = arr._array.squeeze()
+        except (ValueError, Exception) as _sq_e:
+            if 'layout' not in str(_sq_e).lower() and 'ShapeError' not in str(_sq_e):
+                raise
+            # 兜底：flatten+reshape 复制通道（np.array(arr) 构造器复用
+            # 非连续 Rust 缓冲同样失败——escher 实证；flatten 经 Rust
+            # flatten() 产出连续 (size,) 缓冲，reshape 至去长度1轴目标
+            # 形状——值语义等价，视图语义降级为复制记录为子集限制）。
+            try:
+                # 目标形状 = 去长度1轴（真 squeeze 语义；此前误用原形状
+                # 致 escher 兜底返回 (2,2,2) 未去轴）
+                _target = tuple(_d for _d in arr.shape if _d != 1)
+                _flat = arr.flatten()
+                _contig = _flat.reshape(_target) if _target else _flat
+                result = _contig._array
+                # Rust squeeze 不再需要（形状已预去轴）；复用语义：
+                # flatten→reshape 产物即 squeeze 目标形状
+                if getattr(arr, '_raw_data', None) is not None:
+                    return _wrap_result(result)
+                _out = _wrap_result(result)
+                if hasattr(_out, 'base'):
+                    _out.base = arr
+                return _out
+            except Exception:
+                raise _sq_e
         if getattr(arr, '_raw_data', None) is not None:
             return _wrap_result(result)
         out = _wrap_result(result)

@@ -1858,8 +1858,24 @@ def ediff1d(ary, to_end=None, to_begin=None):
 
 
 def diff(a, n=1, axis=-1):
-    """沿轴计算 n 阶差分。"""
-    return _wrap(_core.diff(_asarray(a)._array, n, axis))
+    """沿轴计算 n 阶差分。
+
+    numpy 语义对齐（typography-text-path.py:15 实证 np.diff(X) 空轴：
+    Rust 侧 axis_size<=1 报 ValueError，numpy 实测长度 1/0 返回空数组
+    shape (0,...)）。Python 层预检查轴长度，<=n 时构造同维零数组。
+    """
+    arr = _asarray(a)
+    rust_arr = arr._array
+    # Rust ndarray 的 ndim/shape 为属性（int/tuple）而非方法（实证探测）
+    _nd = rust_arr.ndim
+    _ax_i = axis if axis >= 0 else _nd + axis
+    if 0 <= _ax_i < _nd:
+        _ax_len = rust_arr.shape[_ax_i]
+        if _ax_len <= n:
+            _new_shape = list(rust_arr.shape)
+            _new_shape[_ax_i] = 0
+            return _wrap(_core.zeros(tuple(_new_shape)))
+    return _wrap(_core.diff(rust_arr, n, axis))
 
 
 def gradient(f, *varargs, axis=None, edge_order=1):

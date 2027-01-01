@@ -505,9 +505,24 @@ class ndarray:
         # 数组语义:np.ndarray 第一位置参数是 shape 而非 data——
         # np.ndarray((3, 0)) 是 shape (3, 0) 的空数组(零填充),不是
         # 3 元素数据。tuple 首参(且无 buffer)一律按 shape 归一化。
+        # 例外（2026-12-31——text-shadow.py V -= (a, b) 实证）：tuple 元素
+        # 全为数值标量时是数据而非 shape（(1.5, 1.0) 被误判为 shape 导致
+        # np.zeros((1.5, 1.0)) TypeError 'float' object cannot be
+        # interpreted as an integer）；shape 语义要求元素为 int（np 同款）。
         if isinstance(data, tuple) and buffer is None and shape is None:
-            shape = data
-            data = None
+            # 注意：不可用裸 all()/any()——rsarray _extra 提供 numpy 风格
+            # all(a, axis=...)（_extra.py:2536）并泄漏进本模块命名空间，
+            # 会把生成器物化为 object 数组致真值误判（ndarray((1.5, 2.5))
+            # 实证递归构造 + zeros((1.5,2.5)) TypeError）。显式循环判定；
+            # type(v) is int 天然排除 bool 子类（numpy shape 语义同款）。
+            _is_shape = True
+            for _v in data:
+                if type(_v) is not int:
+                    _is_shape = False
+                    break
+            if _is_shape:
+                shape = data
+                data = None
         # 兼容的 buffer 视图构造：Subclass(shape, dtype=..., buffer=arr)
         # —— 第一参是形状而非数据，复用 buffer 的值。
         if buffer is not None:
@@ -1782,6 +1797,88 @@ class ndarray:
         if _struct_dt_of(self) is not None:
             if _struct_setitem(self, key, value):
                 return
+        # 布尔掩码行赋值快路径（2026-12-31——scale-logit.py:15 实证：
+        # C[S > 0.5] = colors.to_rgba("C1")，C 为 (1000,4)、掩码 (1000,)，
+        # 此前直达 Rust setitem_multi → "could not broadcast input array of
+        # size 4 into selection of size 904"。numpy 语义：布尔数组索引选择
+        # axis-0 行集合，value 须可广播到 (n_selected, *rest)。实现：经
+        # self[key] 复用既有选择语义取行视图 → 写 value → 行索引写回。
+        # 多维/嵌套掩码仍走原 Rust 路径（形状矩阵复杂，子集记录）。
+        _bm_key = key if isinstance(key, tuple) else (key,)
+        if len(_bm_key) == 1 and _is_ndarray(_bm_key[0]):
+            _bk0 = _bm_key[0]
+            _kd_bm = str(getattr(_bk0, '_dtype', ''))
+            if _kd_bm == 'bool' and getattr(_bk0, 'ndim', 1) == 1 \
+                    and _bk0.shape[0] == (self.shape[0] if self.shape else -1):
+                try:
+                    _sel_rows = _bk0._array.tolist()
+                    _n_sel = builtins.sum(1 for _b in _sel_rows if _b)
+                    if _n_sel == 0:
+                        return  # 空选择 no-op（与 Rust 语义一致）
+                    # value 展平：ndarray/list → 嵌套 list；标量 → 单值
+                    if _is_ndarray(value):
+                        _v_nest = value.tolist()
+                    elif isinstance(value, (list, tuple)):
+                        _v_nest = list(value)
+                    else:
+                        _v_nest = value
+                    # 行内形状（ndim>1 时 value 应为 (row_len,) 或可广播）
+                    if self.ndim == 1:
+                        _v_flat = _flatten_vals(_v_nest)
+                        if builtins.len(_v_flat) == 1:
+                            _v_flat = _v_flat * _n_sel
+                        if builtins.len(_v_flat) != _n_sel:
+                            # 尝试 numpy 风格广播（周期重复）；失败则报错语义对齐
+                            if _n_sel % builtins.len(_v_flat) == 0:
+                                _rep = _n_sel // builtins.len(_v_flat)
+                                _v_flat = _v_flat * _rep
+                            else:
+                                raise ValueError(
+                                    "could not broadcast input array from "
+                                    f"shape ({builtins.len(_v_flat)},) into "
+                                    f"shape ({_n_sel},)")
+                        _w = list(self._array.tolist())
+                        _wi = 0
+                        for _bi, _bv in builtins.enumerate(_sel_rows):
+                            if _bv:
+                                _w[_wi] = _cast_setitem_value(
+                                    _v_flat[_wi], self._dtype)
+                                _wi += 1
+                        _new = ndarray(_w, _dtype=self._dtype)
+                        if hasattr(_new, '_array'):
+                            self._array = _new._array
+                        return
+                    else:
+                        _inner = 1
+                        for _d in self.shape[1:]:
+                            _inner *= _d
+                        _v_flat = _flatten_vals(_v_nest)
+                        if builtins.len(_v_flat) == _inner:
+                            _row_vals = _v_flat
+                        elif builtins.len(_v_flat) == 1:
+                            _row_vals = _v_flat * _inner
+                        elif _inner % builtins.len(_v_flat) == 0:
+                            _row_vals = _v_flat * (_inner // builtins.len(_v_flat))
+                        else:
+                            raise ValueError(
+                                "could not broadcast input array into shape "
+                                f"({_n_sel},{_inner})")
+                        _wr = list(self._array.tolist())
+                        _wi = 0
+                        for _bi, _bv in builtins.enumerate(_sel_rows):
+                            if _bv and _wi < builtins.len(_wr):
+                                _wr[_wi] = [
+                                    _cast_setitem_value(_row_vals[_ii], self._dtype)
+                                    for _ii in builtins.range(_inner)]
+                                _wi += 1
+                        _new = ndarray(_wr, _dtype=self._dtype)
+                        if hasattr(_new, '_array'):
+                            self._array = _new._array
+                        return
+                except ValueError:
+                    raise
+                except Exception:
+                    pass  # 兜底：回落原 Rust 路径（行为同前）
         # object 数组赋值：直接写入 _raw_data 引用（Rust 无 object 存储）
         _raw_o = getattr(self, '_raw_data', None)
         if str(self._dtype) == 'object' and _raw_o is None:
@@ -2004,6 +2101,24 @@ class ndarray:
                     _sel_shape = tuple(getattr(self[key], 'shape', _sel_shape))
                 except Exception:
                     pass
+            # tuple/list 右值含形状信息（嵌套序列）时先转 ndarray——否则
+            # _setitem_value 直接展平为浮点列表丢失形状，Rust setitem_multi
+            # 按 selection 精确长度校验致广播失败（collection.py:138 实证：
+            # verts(10,4,2)[:] = [0,0],[1,0],[1,1],[0,1]——值 (4,2) 应广播
+            # 至 (10,4,2)，展平后 8≠80 报 "could not broadcast ... 8 into 80"）。
+            # 标量/一维数值序列不受影响（转换后 _is_ndarray 分支照常处理）。
+            if isinstance(value, (list, tuple)) and not isinstance(value, generic) \
+                    and not _is_ndarray(value):
+                try:
+                    # tuple 经 _tuple_operand_to_array 数据语义转换（tinybot.py:141
+                    # 实证 P[0,0] = (150, 250)——ndarray(tuple) 首参走 shape 语义
+                    # 误判 shape (150,250) 巨大数组 → 广播失败 "into shape (2)"；
+                    # list 不触发 shape 守卫（_tuple_operand_to_array 既有先例）。
+                    value = _tuple_operand_to_array(value)
+                    if _is_ndarray(value) and value.ndim >= 1:
+                        pass  # 已转换；下方 _is_ndarray 分支照常处理
+                except Exception:
+                    pass
             if _is_ndarray(value):
                 try:
                     bcast_shape = _broadcast_shape(_sel_shape, value.shape)
@@ -2057,7 +2172,7 @@ class ndarray:
         if _is_ndarray(other):
             res = _wrap_result(self._array + other._array, dt)
         elif isinstance(other, (tuple, list)):
-            other = ndarray(other)
+            other = _tuple_operand_to_array(other)
             res = _wrap_result(self._array + other._array, dt)
         else:
             res = _wrap_result(self._array + other, dt)
@@ -2091,7 +2206,7 @@ class ndarray:
         if _is_ndarray(other):
             r = _wrap_result(self._array - other._array, dt)
         elif isinstance(other, (tuple, list)):
-            other_arr = ndarray(other)
+            other_arr = _tuple_operand_to_array(other)
             r = _wrap_result(self._array - other_arr._array, dt)
         else:
             r = _wrap_result(self._array - other, dt)
@@ -2139,7 +2254,7 @@ class ndarray:
             _extra_module._fp_arith_check(self, other, res, 'multiply')
             return res
         if isinstance(other, (tuple, list)):
-            other = ndarray(other)
+            other = _tuple_operand_to_array(other)
             res = _wrap_result(self._array * other._array, dt)
             _extra_module._fp_arith_check(self, other, res, 'multiply')
             return res
@@ -2214,7 +2329,7 @@ class ndarray:
         if _is_ndarray(other):
             res = _wrap_result(self._array / other._array, dt)
         elif isinstance(other, (tuple, list)):
-            other = ndarray(other)
+            other = _tuple_operand_to_array(other)
             res = _wrap_result(self._array / other._array, dt)
         else:
             res = _wrap_result(self._array / other, dt)
@@ -2368,11 +2483,23 @@ class ndarray:
                 return _r_p
             except Exception:
                 pass
+        # 空数组短路（numpy 语义——空数组任意幂运算返回同形空数组；
+        # Rust core power 对 size-0 数组广播失败报 "Broadcasting failed"，
+        # typography-text-path.py:15 实证 np.diff(X)**2 空轴链）。
+        # 构造通道：np.zeros(shape)（模块内既有惯例——nonzero 路径同款）。
+        if self.size == 0:
+            return _wrap_result(np.zeros(tuple(self.shape)), self._dtype)
         if _is_ndarray(other):
             # Rust core broadcasts elementwise power (e.g. (1,)**(4,1)).
+            if other.size == 0:
+                # 幂侧空数组：广播规则——结果取 self 形状（numpy：空幂侧
+                # 与任意形状广播 → 该形状空数组）
+                return _wrap_result(np.zeros(tuple(self.shape), ), self._dtype)
             return _wrap_result(self._array ** other._array, self._dtype)
         if isinstance(other, (tuple, list)):
             other_arr = ndarray(other)
+            if other_arr.size == 0:
+                return _wrap_result(np.zeros(tuple(self.shape)), self._dtype)
             return _wrap_result(self._array ** other_arr._array, self._dtype)
         return _wrap_result(np.power(self._array, np.ndarray([other])), self._dtype)
 
@@ -3863,6 +3990,25 @@ def _is_raw_ndarray(obj):
 def _is_any_ndarray(obj):
     """检查对象是否为 rsarray ndarray 或底层 Rust 绑定 ndarray。"""
     return _is_ndarray(obj) or _is_raw_ndarray(obj)
+
+
+def _tuple_operand_to_array(other):
+    """算术/广播操作数 tuple → ndarray（数据语义）。
+
+    numpy 的 ``arr + (a, b)`` 经 asarray 把 tuple 强制为**数据**（逐元素
+    广播），而非 shape；rsarray 的 ndarray 首参 tuple 走 shape 语义
+    （np.ndarray 构造器兼容），算术路径不可直接 ndarray(tuple)——
+    ``p1 + (+20, -20)``（text-shadow.py:44 实证）会被误判为 shape
+    (20, -20) → zeros 负维 OverflowError；float tuple 同理误路由。
+    此处把嵌套 tuple 递归转为 list（list 不触发 shape 守卫）再构造。
+    """
+    if isinstance(other, tuple):
+        def _conv(v):
+            if isinstance(v, (tuple, list)):
+                return [_conv(x) for x in v]
+            return v
+        other = _conv(other)
+    return ndarray(other)
 
 
 def _wrap_result(result, dtype="float64"):
@@ -9312,21 +9458,35 @@ class memmap(ndarray):
 
 def zeros(shape, dtype=None, order='C', buffer=None, *, device=None, like=None):
     """返回指定形状的零数组。"""
-    _sh0 = shape if isinstance(shape, (tuple, list)) else (shape,)
+    # numpy 语义（2026-12-31——multisample.py:75 实证 zeros((50.0,100.0)）：
+    # float shape 自动 int() 截断（np.zeros((2.7,)) → shape (2,)）；负值/
+    # 非整数不可截断者交由 _check_alloc_size 报原有错误。
+    def _as_int_shape(s):
+        if isinstance(s, (list, tuple)):
+            return type(s)(_as_int_shape(v) for v in s)
+        if isinstance(s, float) and not isinstance(s, bool):
+            if s != int(s) or s < 0:
+                return s  # 非截断值——保持原样走校验报错路径
+            return int(s)
+        return s
+
+    # 标量 shape（np.zeros(5)）需包装为 (5,)——原实现 isinstance 分支处理，
+    # 重构时丢失；_check_alloc_size 对标量迭代即崩（elegant-scatter:27 实证）
+    _sh0 = _as_int_shape(shape) if isinstance(shape, (tuple, list)) else (_as_int_shape(shape),)
     _check_alloc_size(_sh0)
     dt_obj = _as_struct_dtype(dtype)
     if dt_obj is not None:
-        result = _wrap_structured(dt_obj, _make_struct_filled(shape, dt_obj, _zero_scalar_for))
+        result = _wrap_structured(dt_obj, _make_struct_filled(_sh0, dt_obj, _zero_scalar_for))
         if not tuple(_sh0):
             # 0-d 结构化：保持空形状表示（_struct_shape 会把单记录推断成 (1,)）
             result._rs_shape_override = ()
     else:
         _su = _string_dtype_spec(dtype)
         if _su is not None:
-            result = _string_filled(shape, '', _su)
+            result = _string_filled(_sh0, '', _su)
         else:
             _dtype = _resolve_dtype(dtype)
-            raw = _maybe_native_complex(np.zeros(shape), _dtype)
+            raw = _maybe_native_complex(np.zeros(_sh0), _dtype)
             result = _attach_byteorder(
                 ndarray(raw._array if hasattr(raw, '_array') else raw, _dtype=_dtype),
                 dtype)
@@ -10703,15 +10863,20 @@ class _IndexExpression:
         max_ndim = builtins.max(a.ndim for a in arraylets)
         if max_ndim >= 2:
             # 2-D 拼接：0-d → (1,1)，1-d 按轴整形为列/行
+            # numpy IndexExpression 语义（2026-12-31 修正——threed/bunny-2
+            # 实证 np.c_[V(2503,2), ones(2503)] 此前 1-d 片段 axis==1 被
+            # reshape(1, N) 为行 → concatenate 维度不匹配 ValueError；
+            # 正确：c_（axis=1）下 1-d 片段为列 (N,1)，r_（axis=0）下为行
+            # (1,N)——与 np.c_/np.r_ 实测语义一致）。
             norm = []
             for a in arraylets:
                 if a.ndim == 0:
                     norm.append(ndarray([[a.tolist()]]))
                 elif a.ndim == 1:
                     if axis == 1:
-                        norm.append(a.reshape(1, a.shape[0]))
-                    else:
                         norm.append(a.reshape(a.shape[0], 1))
+                    else:
+                        norm.append(a.reshape(1, a.shape[0]))
                 else:
                     norm.append(a)
             return concatenate(norm, axis=axis)
