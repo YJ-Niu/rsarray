@@ -2556,7 +2556,8 @@ def all(a, axis=None, out=None, keepdims=False, *, where=True):
     _check_array_function(a)
     arr = _asarray(a)
     if axis is None:
-        return builtin_all(v != 0 for v in _flat(arr))
+        # Rust-level reduction: min of boolmask > 0.5 means all True
+        return np.greater_equal(np.min(_boolmask(arr)), 0.5)
     return np.greater(np.min(_boolmask(arr), axis), 0.5)
 
 
@@ -2567,7 +2568,8 @@ def any(a, axis=None, out=None, keepdims=False, *, where=True):
     _check_array_function(a)
     arr = _asarray(a)
     if axis is None:
-        return builtin_any(v != 0 for v in _flat(arr))
+        # Rust-level reduction: max of boolmask > 0.5 means any True
+        return np.greater(np.max(_boolmask(arr)), 0.5)
     return np.greater(np.max(_boolmask(arr), axis), 0.5)
 
 
