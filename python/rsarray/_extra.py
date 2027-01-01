@@ -45,6 +45,10 @@ def _flat(a):
     np = _np()
     if hasattr(a, '__class__') and a.__class__.__name__ == 'Poly':
         a = a.coef if hasattr(a, 'coef') else np.array(list(a))
+    # ravel().tolist() 直接返回一维 flat 列表，避免 tolist()+Python 栈展开的 O(n) 开销
+    arr = _asarray(a)
+    if hasattr(arr, 'ravel'):
+        return arr.ravel().tolist()
     out = []
     stack = [_asarray(a).tolist()]
     while stack:
