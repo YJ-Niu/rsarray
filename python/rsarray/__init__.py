@@ -1925,6 +1925,25 @@ class ndarray:
         # 布尔掩码空选择：数组语义下为 no-op，避免 Rust 端空索引 panic
         if _empty_bool_mask_key(key):
             return
+        # 快路径：全形状布尔掩码 + 标量值 → 用 where 矢量化完成，避免将
+        # 整个掩码经 tolist()+_convert_nested 转成 Python 列表（O(n) Python
+        # 开销，1000x1000 数组耗时 ~1.6s）。where 在 Rust 侧并行执行。
+        _k0 = key if isinstance(key, tuple) else (key,)
+        if (len(_k0) == 1 and _is_ndarray(_k0[0])
+                and str(getattr(_k0[0], '_dtype', '')) == 'bool'
+                and tuple(_k0[0].shape) == tuple(self.shape)
+                and not _is_ndarray(value)
+                and not isinstance(value, (list, tuple))):
+            _scalar_val = value
+            if isinstance(_scalar_val, float) and _scalar_val != _scalar_val:
+                pass  # NaN：不走快路径（整数数组会抛，浮点数组交给 Rust where）
+            elif str(self._dtype) in _INT_DTYPES:
+                pass  # 整数数组：交给常规路径做溢出检查
+            else:
+                _val_arr = full(self.shape, _scalar_val, dtype=self._dtype)
+                _res = np.where(_k0[0]._array, _val_arr._array, self._array)
+                self._array = _res
+                return
         # 整数溢出语义：向整数数组赋越界/NaN 值抛异常（数组语义）
         _dt_si = getattr(self, '_dtype', None)
         if _dt_si in _INT_DTYPES:
@@ -4227,8 +4246,13 @@ def _empty_bool_mask_key(key):
 
     for k in items:
         if hasattr(k, '_array') and getattr(k, '_dtype', None) == 'bool':
-            if not _has_true(k._array.tolist()):
-                return True
+            # 使用 Rust 级 any() 避免 tolist()+递归的 O(n) Python 开销
+            try:
+                if not _py_bool(k.any()):
+                    return True
+            except Exception:
+                if not _has_true(k._array.tolist()):
+                    return True
     return False
 
 
