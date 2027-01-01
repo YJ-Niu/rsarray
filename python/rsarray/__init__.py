@@ -877,11 +877,14 @@ class ndarray:
         return format(str(self), fmt)
 
     def __len__(self):
+        # 0-d 数组无长度（numpy 语义：len(0-d) 抛 TypeError——
+        # transforms-floating-axis 实证：numpy.array(0-d) 经 __len__ 误判
+        # 序列 → (8,) 而非标量）。此前返回 1 破坏 numpy 消费面。
+        if self.ndim == 0:
+            raise TypeError("len() of unsized object")
         raw = getattr(self, '_raw_data', None)
         if raw is not None:
             return len(raw)
-        if self.ndim == 0:
-            return 1
         return len(self._array)
 
     def tofile(self, file, sep='', format='%s'):
@@ -983,9 +986,14 @@ class ndarray:
         return _numeric_tobytes(self, order)
 
     def __iter__(self):
-        # 一维（及标量）按元素迭代产生 Python 标量；高维按首轴迭代产生子数组，
+        # 0-d 数组不可迭代（numpy 语义：iter(0-d) 抛 TypeError——
+        # transforms-floating-axis 实证：numpy.array(0-d) 经 __iter__ 误判
+        # 序列 → (8,) 而非标量）。此前 iter([vals]) 破坏 numpy 消费面。
+        if self.ndim == 0:
+            raise TypeError("iteration over a 0-d array")
+        # 一维按元素迭代产生 Python 标量；高维按首轴迭代产生子数组，
         # 与 rsarray 行为一致（如 a, b = np.random.randn(2, n) 得到两个数组）。
-        if self.ndim <= 1:
+        if self.ndim == 1:
             vals = self.tolist()
             if isinstance(vals, list):
                 return iter(vals)
@@ -994,6 +1002,14 @@ class ndarray:
 
     @property
     def __array_struct__(self):
+        # 0-d 数组抛 AttributeError（transforms-floating-axis 实证：
+        # numpy.array(0-d rsarray 标量) 在 __buffer__ 禁用后回退
+        # __array_struct__ 协议——此前返回自身（非合法 PyCapsule）致
+        # "invalid __array_struct__" ValueError）。抛 AttributeError 使
+        # numpy 改用 __array_interface__（shape=() 单元素数据——0-d 标量
+        # 语义正确）。非 0-d 保持既有兼容句柄行为。
+        if self.ndim == 0:
+            raise AttributeError('__array_struct__')
         # 兼容句柄（此处返回自身，array() 会解包）
         return self
 
@@ -1055,20 +1071,13 @@ class ndarray:
             # hashlib/memoryview 看到的是目标 dtype 的真实字节。
             return memoryview(bytearray(self.tobytes()))
         if self.ndim == 0:
-            # Rust 0-d 缓冲协议长度损坏（len 返回标量值而非 itemsize，
-            # bytes(np.array(567.)) 会得 567 字节）：按 dtype 逐元素编码，
-            # 保证单元素 itemsize 字节（数组语义）。
-            import struct as _st0
-            _dt0 = getattr(self, '_dtype', 'float64')
-            _fmt0 = _TOBYTES_STRUCT.get(_dt0, 'd')
-            _v0 = self.tolist()
-            if _fmt0 == '?':
-                _b0 = bytes(1 if _v0 else 0)
-            elif _fmt0 in ('d', 'f'):
-                _b0 = _st0.pack('<' + _fmt0, float(_v0))
-            else:
-                _b0 = _st0.pack('<' + _fmt0, int(_v0))
-            return memoryview(_b0)
+            # 0-d 数组不可缓冲（numpy 语义：unsized object 无 buffer 协议——
+            # transforms-floating-axis 实证：numpy.array(0-d rsarray 标量)
+            # 经 __buffer__ 导出 8 字节被解读为 (8,) uint8 而非标量，致真 mpl
+            # Bbox.from_extents "inhomogeneous shape" ValueError）。此前逐元素
+            # 编码 8 字节缓冲破坏 numpy 标量化。BufferError 使 numpy 回退
+            # __array_interface__/标量路径获得正确 0-d 语义。
+            raise BufferError("cannot make a buffer of an unsized object")
         return memoryview(self._array)
 
     def __buffer__(self, flags):
@@ -3799,6 +3808,23 @@ class ndarray:
                 self._dtype_obj = _rs.dtype(_fields)
             except Exception:
                 pass
+
+
+# ---- numbers.abc 注册（0-d ndarray 数值协议，numpy 标量语义对齐）----
+# transforms-hist 实证：rotation = 180 * arctan2(...) / pi 为 0-d ndarray，
+# 真 mpl 3.11.2 text.py set_rotation 的 isinstance(s, numbers.Real) 检查
+# 失败致 ValueError。numpy 的 0-d 数组/标量是 numbers.Real/Integer/Complex
+# 实例；rsarray ndarray 对齐：__float__/__int__/__complex__ 已备，注册后
+# 0-d 实例获得完整数值协议消费面（isinstance 判定/数值比较/math 函数/
+# fractions 等）。__index__ 已带 dtype 守卫（float 0-d 抛 TypeError）——
+# Integer 注册不破坏该守卫语义。
+import numbers as _numbers_mod
+
+_numbers_mod.Number.register(ndarray)
+_numbers_mod.Complex.register(ndarray)
+_numbers_mod.Real.register(ndarray)
+_numbers_mod.Rational.register(ndarray)
+_numbers_mod.Integral.register(ndarray)  # numbers.Integral（无 Integer 名）
 
 
 class recarray(ndarray):

@@ -139,8 +139,8 @@ float_power = pow
 
 
 def negative(x):
-    """逐元素取负。"""
-    return _np().multiply(x, -1.0)
+    """逐元素取负（Rust 原生 __neg__ 路径，避免 multiply 乘法开销）。"""
+    return -x
 
 
 def positive(x):
