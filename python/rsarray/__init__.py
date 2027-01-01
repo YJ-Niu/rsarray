@@ -10880,7 +10880,21 @@ class _IndexExpression:
                 else:
                     norm.append(a)
             return concatenate(norm, axis=axis)
-        # 全 0-d/1-d → 1-d 结果（标量补一位）
+        # 全 0-d/1-d 片段：
+        # - axis=1（c_）：列追加——每片段升维 (N,1) 后水平拼接（numpy
+        #   IndexExpression 语义：np.c_([1,2,3],[4,5,6],[7,8,9]) → (3,3)；
+        #   unsorted/3d/surf 实证 np.c_[X.ravel(), Y.ravel()-0.5, Z.ravel()]
+        #   此前平铺成 1-d (3N,) → 下游 V[F]/T[...,2]/mean(axis=1) 维度
+        #   塌缩 AxisError "axis 1 is out of bounds for array of dimension 1"）
+        # - axis=0（r_）/标量补位：保持既有 1-d 平铺语义
+        if axis == 1:
+            norm = []
+            for a in arraylets:
+                if a.ndim == 0:
+                    norm.append(ndarray([[a.tolist()]]))
+                else:
+                    norm.append(a.reshape(a.shape[0], 1))
+            return concatenate(norm, axis=1)
         flat = []
         for a in arraylets:
             if a.ndim == 0:
