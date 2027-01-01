@@ -1177,6 +1177,9 @@ def delete(arr, obj, axis=None):
         obj = list(range(start, stop, step))
     elif isinstance(obj, int) or _scalar_idx(obj):
         obj = [int(obj)]
+    elif hasattr(obj, 'ndim') and obj.ndim == 0:
+        # 0-d 数组：先取标量再放入列表（避免 set() 对 0-d 数组迭代抛 TypeError）
+        obj = [int(obj.item())]
     obj = sorted(set(obj))
     
     result = _core.delete_rs(arr._array, obj, axis)

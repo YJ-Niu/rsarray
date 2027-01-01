@@ -462,6 +462,24 @@ class ndarray:
         imag: 数组的虚部。
     """
 
+    # ufunc 名 → 二元运算符映射（__array_ufunc__ 消费——transforms-hist-
+    # alternative 实证：真 mpl Affine2D.translate 的 self._mtx[0,2] += tx
+    # 中 tx 为 rsarray 0-d ndarray（-Zm[0]），numpy 就地加对 ndarray 目标
+    # 经 __array_ufunc__(add) 分派——此前一律 NotImplemented 致
+    # "operand type(s) all returned NotImplemented" TypeError）。映射到
+    # 既有 Python 层运算符（含 dtype 提升/字符串/complex 全语义）。
+    _UFUNC_BINOPS = {
+        'add': '__add__', 'subtract': '__sub__', 'multiply': '__mul__',
+        'true_divide': '__truediv__', 'floor_divide': '__floordiv__',
+        'mod': '__mod__', 'power': '__pow__',
+        'greater': '__gt__', 'greater_equal': '__ge__',
+        'less': '__lt__', 'less_equal': '__le__', 'eq': '__eq__',
+        'ne': '__ne__',
+    }
+    # 比较 ufunc 的结果为 bool ndarray（Python __gt__ 等已返回 bool ndarray）
+    _UFUNC_UNOPS = {'negative': '__neg__', 'positive': '__pos__',
+                   'absolute': '__abs__'}
+
     def __array_ufunc__(self, ufunc, method, *inputs, **kwargs):
         # CPython operator 模块分发(如 operator.concat):无对应
         # 实现,模仿 直接 TypeError("Concatenation operation is
@@ -471,6 +489,54 @@ class ndarray:
             raise TypeError(
                 "Concatenation operation is not implemented for "
                 "rsarray arrays")
+        # 数值 ufunc 分派（method='__call__'；accumulate/reduce/outer 等
+        # 高级 method 返回 NotImplemented 交还 numpy 默认处理——子集仅覆盖
+        # 元素级二元/一元运算）。**unbound 调用**（self.__add__ 是绑定方法，
+        # 再传 self 会双计致 "takes 2 positional arguments but 3 were
+        # given"——transforms-hist-alternative 实证）：getattr(type(self),
+        # op) 取 unbound 函数显式传操作数。rsarray 操作数与 numpy/标量混合：
+        # 非 rsarray 操作数经 numpy 转换（__array__ 通道）保 dtype 语义。
+        if method == '__call__':
+            _name = getattr(ufunc, '__name__', None) or str(ufunc)
+            _rs_idx = [i for i, x in enumerate(inputs) if _is_ndarray(x)]
+            if _rs_idx:
+                _cls = type(self)
+                _op_name = self._UFUNC_BINOPS.get(_name)
+                _un_op = self._UFUNC_UNOPS.get(_name)
+                # 混合操作数（rsarray + numpy/其他非 rsarray 数组）：委托真
+                # numpy ufunc——rsarray 操作数经 __array__ 转 numpy 数组后由
+                # numpy 处理（dtype 提升/广播全语义）。rsarray 内部 __add__/
+                # __radd__ 不收 numpy 数组操作数（"Unsupported operand type" /
+                # "'ndarray' object is not an instance of 'ndarray'"——
+                # transforms-hist-alternative 实证），故混合路径必须委托。
+                _has_foreign_array = any(
+                    (not _is_ndarray(x)) and hasattr(x, 'shape')
+                    for x in inputs)
+                if _has_foreign_array:
+                    try:
+                        import numpy as _np_mod
+                        _conv = tuple(
+                            _np_mod.asarray(x) if _is_ndarray(x) else x
+                            for x in inputs)
+                        return ufunc(*_conv, **kwargs)
+                    except Exception:
+                        return NotImplemented
+                if _op_name is not None and len(inputs) == 2:
+                    _fn = getattr(_cls, _op_name, None)  # unbound
+                    if callable(_fn):
+                        _a, _b = inputs
+                        # 纯 rsarray + 标量：Python 运算符语义（dtype 提升）
+                        if _is_ndarray(_a):
+                            return _fn(_a, _b)
+                        _rop_name = ('__r' + _op_name[2:])
+                        _rop = getattr(_cls, _rop_name, None)
+                        if callable(_rop):
+                            return _rop(_b, _a)
+                        return NotImplemented
+                if _un_op is not None and len(inputs) == 1:
+                    _fn = getattr(_cls, _un_op, None)
+                    if callable(_fn):
+                        return _fn(inputs[0])
         return NotImplemented
 
     def __init__(self, data=None, _dtype="float64", _fields=None, _raw_data=None,
@@ -1012,6 +1078,25 @@ class ndarray:
             raise AttributeError('__array_struct__')
         # 兼容句柄（此处返回自身，array() 会解包）
         return self
+
+    def __array__(self, dtype=None, copy=None):
+        # PEP 3118 __array__ 协议（transforms-hist-alternative 实证：真 mpl
+        # Affine2D.translate 的 self._mtx[0,2] += tx 中 _mtx 为真 numpy 数组、
+        # tx 为 rsarray 0-d ndarray（-Zm[0]）——numpy 就地加对 numpy 目标 +
+        # 非 numpy 操作数经 __array__ 转换消费；此前 ndarray 无 __array__
+        # 致 numpy 无法转换 rsarray 操作数，__array_ufunc__ 亦 NotImplemented
+        # → "operand type(s) all returned NotImplemented" TypeError）。
+        # 经 __array_interface__ 通道返回底层数据（dtype 精确），numpy 侧
+        # 获得真 numpy 数组参与运算（0-d → numpy 0-d 标量语义）。
+        _ = copy
+        try:
+            ai = self.__array_interface__
+        except AttributeError:
+            raise TypeError(
+                "cannot convert rsarray object to numpy array "
+                "(no __array_interface__)")
+        import numpy as _np_mod
+        return _np_mod.asarray(ai)
 
     def __array_wrap__(self, obj, context=None, return_scalar=False):
         """兼容：把 obj 包装成与 self 同 dtype 的数组（保留形状）。"""
