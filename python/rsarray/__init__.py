@@ -62,6 +62,7 @@ import operator as _operator
 import warnings as _warnings
 from ._dtypes import _set_type_hook as _set_dtype_type_hook
 from .exceptions import AxisError  # noqa E401
+import numbers as _numbers_mod
 
 ufunc = _core.ufunc  # 顶层 ufunc 类型
 
@@ -981,21 +982,24 @@ class ndarray:
         if cpx is not None:
             return list(cpx)
         dt = getattr(self, '_dtype', 'float64')
-        raw_list = self._array.tolist()
+        # ravel().tolist() returns flat 1D list directly (no recursion needed);
+        # then reshape back to original shape for nested output.
+        raw_list = self._array.ravel().tolist()
+        shape = self.shape
         if dt == 'int64':
-            return _convert_nested(raw_list, int)
-        if isinstance(dt, str) and dt.startswith('M8'):
+            conv = [int(v) for v in raw_list]
+        elif isinstance(dt, str) and dt.startswith('M8'):
             # datetime64：epoch 数值 → ISO 字符串
-            return _convert_nested(raw_list, lambda v: _fmt_datetime(v, dt))
-        if isinstance(dt, str) and dt.startswith('m8'):
+            conv = [_fmt_datetime(v, dt) for v in raw_list]
+        elif isinstance(dt, str) and dt.startswith('m8'):
             # timedelta64（generic）：int 数值
-            return _convert_nested(raw_list, int)
-        if dt in ('int8', 'int16', 'int32'):
+            conv = [int(v) for v in raw_list]
+        elif dt in ('int8', 'int16', 'int32'):
             # 底层为 f64 存储的窄有符号 int：tolist 按 numpy 语义返回 int
-            return _convert_nested(raw_list, int)
-        if dt == 'bool':
-            return _convert_nested(raw_list, builtins.bool)
-        if dt in ('uint8', 'uint16', 'uint32', 'uint64'):
+            conv = [int(v) for v in raw_list]
+        elif dt == 'bool':
+            conv = [builtins.bool(v) for v in raw_list]
+        elif dt in ('uint8', 'uint16', 'uint32', 'uint64'):
             # 底层为 f64 存储：无符号值按位宽补码还原（负存储 = 高位值）
             _umask = {8: 0xFF, 16: 0xFFFF, 32: 0xFFFFFFFF,
                       64: (1 << 64) - 1}[int(dt[4:])]
@@ -1005,12 +1009,22 @@ class ndarray:
                     return int(v) & _umask
                 except (ValueError, OverflowError):
                     return 0  # NaN 等非法值（与 array() 路径一致）
-            return _convert_nested(raw_list, _uint_conv)
-        if dt == 'string_':
-            raw = getattr(self, '_raw_data', None)
-            if raw is not None:
-                return list(raw)
-        return raw_list
+            conv = [_uint_conv(v) for v in raw_list]
+        else:
+            conv = raw_list
+        if len(shape) > 0 and len(conv) == int(__import__('math').prod(shape)):
+            # reshape flat list back to nested structure
+            def _reshape(flat, shp):
+                if len(shp) == 1:
+                    return flat
+                n = shp[0]
+                rest = int(__import__('math').prod(shp[1:]))
+                return [_reshape(flat[i * rest:(i + 1) * rest], shp[1:]) for i in range(n)]
+            result = _reshape(conv, shape)
+            return result[0] if len(shape) == 0 else result
+        if len(shape) == 0 and len(conv) == 1:
+            return conv[0]
+        return conv
 
     @property
     def data(self):
@@ -3903,7 +3917,6 @@ class ndarray:
 # 0-d 实例获得完整数值协议消费面（isinstance 判定/数值比较/math 函数/
 # fractions 等）。__index__ 已带 dtype 守卫（float 0-d 抛 TypeError）——
 # Integer 注册不破坏该守卫语义。
-import numbers as _numbers_mod
 
 _numbers_mod.Number.register(ndarray)
 _numbers_mod.Complex.register(ndarray)
@@ -4333,17 +4346,25 @@ def _convert_nested(data, converter):
 
 def _ndarray_to_index_list(k):
     """将 ndarray 索引转为 Rust 可解析的 Python list，保留多维嵌套结构。"""
-    raw = k._array.tolist()  # preserve shape: [[1],[5],[7],[2]] or [1,0,1,0,1]
+    raw = k._array.ravel().tolist()  # flat list directly
     dtype_name = getattr(k, '_dtype', 'float64')
+    shape = k.shape
 
     def _convert(v):
-        if isinstance(v, (list, tuple)):
-            return [_convert(x) for x in v]
         if dtype_name == 'bool':
             return builtins.bool(v)
         return int(v)
 
-    return _convert(raw)
+    conv = [_convert(v) for v in raw]
+    if len(shape) > 1 and len(conv) == int(__import__('math').prod(shape)):
+        def _reshape(flat, shp):
+            if len(shp) == 1:
+                return flat
+            n = shp[0]
+            rest = int(__import__('math').prod(shp[1:]))
+            return [_reshape(flat[i * rest:(i + 1) * rest], shp[1:]) for i in range(n)]
+        return _reshape(conv, shape)
+    return conv
 
 
 def _empty_bool_mask_key(key):
@@ -8217,7 +8238,7 @@ def array(data, dtype=None, copy=True, order='K', subok=False, ndmin=0):
             _s_shape = None
             _s_scalar = False
             if _is_ndarray(data):
-                flat = _pyflat(data.tolist())
+                flat = data.ravel().tolist()
             elif isinstance(data, (list, tuple)):
                 # 纯嵌套列表（无数组元素，含多维）：直接展平 + 保留形状。
                 _has_arr_el = builtins.any(
@@ -8228,8 +8249,8 @@ def array(data, dtype=None, copy=True, order='K', subok=False, ndmin=0):
                     _exp = []
                     for _it in data:
                         if _is_ndarray(_it):
-                            _t = _it.tolist()
-                            _exp.append(_pyflat(_t) if isinstance(_t, list) else [_t])
+                            _t = _it.ravel().tolist()
+                            _exp.append(_t if isinstance(_t, list) else [_t])
                         elif (not isinstance(_it, (list, tuple, str, bytes))
                               and hasattr(_it, '__array__')):
                             try:
@@ -8237,8 +8258,8 @@ def array(data, dtype=None, copy=True, order='K', subok=False, ndmin=0):
                             except Exception:
                                 _inner = _it
                             if _is_ndarray(_inner):
-                                _t = _inner.tolist()
-                                _exp.append(_pyflat(_t) if isinstance(_t, list) else [_t])
+                                _t = _inner.ravel().tolist()
+                                _exp.append(_t if isinstance(_t, list) else [_t])
                             elif isinstance(_inner, (list, tuple)):
                                 _exp.extend(_inner)
                             else:
@@ -8252,8 +8273,8 @@ def array(data, dtype=None, copy=True, order='K', subok=False, ndmin=0):
                             # buffer/数组接口对象：解包一层（数组语义）
                             try:
                                 _inner = np.array(_it)
-                                _iv = _inner.tolist()
-                                _mv = _pyflat(_iv) if isinstance(_iv, list) else [_iv]
+                                _iv = _inner.ravel().tolist()
+                                _mv = _iv if isinstance(_iv, list) else [_iv]
                             except Exception:
                                 _mv = [_it]
                             if _mv and builtins.all(
@@ -8541,9 +8562,9 @@ def _check_int_coerce(data, dt):
         return
     try:
         if _contains_ndarray(data):
-            vals = _pyflat(_convert_ndarray_deep(data))
+            vals = np.asarray(_convert_ndarray_deep(data)).ravel().tolist()
         else:
-            vals = _pyflat(data)
+            vals = np.asarray(data).ravel().tolist()
     except Exception:
         return
     lo, hi = _INT_RANGES[dt]
@@ -8565,7 +8586,9 @@ def _coerce_dtype(arr, _dtype):
         _storage = str(getattr(getattr(arr, '_array', None), 'dtype', '') or '')
         if _storage in ('float16', 'float32', 'float64'):
             try:
-                flat = _pyflat(arr.tolist())
+                flat = arr.ravel().tolist()
+                if not isinstance(flat, list):
+                    flat = [flat]
                 if builtins.any(isinstance(v, float) and v != v for v in flat):
                     newflat = [0 if (isinstance(v, float) and v != v) else v for v in flat]
                     if getattr(arr, 'ndim', 1) == 0:
@@ -8599,8 +8622,7 @@ def _coerce_dtype(arr, _dtype):
     if str(getattr(arr, '_dtype', '')).startswith('complex') and \
             not str(_dtype).startswith('complex'):
         try:
-            _t_co = arr.tolist()
-            _fl_co = _pyflat(_t_co) if isinstance(_t_co, list) else [_t_co]
+            _fl_co = arr.ravel().tolist()
             arr._complex_data = [complex(v) for v in _fl_co]
             arr._dtype = _dtype
             return arr
@@ -8959,8 +8981,13 @@ def array_equal(a, b, equal_nan=False):
     b = _to_ndarray(b)
     if a.shape != b.shape:
         return False
-    la = _pyflat(a.tolist())
-    lb = _pyflat(b.tolist())
+    # ravel().tolist() 直接返回 flat 列表，避免 _pyflat 递归展开（O(n) Python）
+    la = a.ravel().tolist()
+    lb = b.ravel().tolist()
+    if not isinstance(la, list):
+        la = [la]
+    if not isinstance(lb, list):
+        lb = [lb]
     if len(la) != len(lb):
         return False
     for x, y in zip(la, lb):
@@ -9186,10 +9213,11 @@ def _resolve_dtype(dtype):
                   '?': 'bool'}
     if dt_str in _CHARCODES:
         return _CHARCODES[dt_str]
-    if dt_str in _PREFIX_DTYPE_NAMES:
-        return _PREFIX_DTYPE_NAMES[dt_str]
-    # 非结构化 void：'V0'/'V3'/'>V3' 等保留原样作标签
+    # 带字节序前缀的 dtype 串（<i2、>f4、|u1、=i4 …）→ 归一化名
     _core_dt = dt_str[1:] if dt_str and dt_str[0] in '<>|=' else dt_str
+    if _core_dt in _PREFIX_DTYPE_NAMES:
+        return _PREFIX_DTYPE_NAMES[_core_dt]
+    # 非结构化 void：'V0'/'V3'/'>V3' 等保留原样作标签
     if len(_core_dt) >= 2 and _core_dt[0] in 'vV' and _core_dt[1:].isdigit():
         return _core_dt
     if dt_str in ("object", "object_", "O"):
@@ -10109,22 +10137,14 @@ arange.__text_signature__ = (
 
 def searchsorted(a, v, side='left', sorter=None):
     """查找值在有序数组中应插入的位置。"""
+    _ = sorter
     arr = ndarray(a)
     v_arr = ndarray(v)
-    # 纯 Python 二分查找实现，无第三方依赖
-    import bisect
-    a_flat = arr.ravel().tolist()
-    if not isinstance(a_flat, list):
-        a_flat = [a_flat]
-    v_flat = v_arr.ravel().tolist()
-    if not isinstance(v_flat, list):
-        v_flat = [v_flat]
-    result = []
-    for val in v_flat:
-        if side == 'left':
-            result.append(bisect.bisect_left(a_flat, val))
-        else:
-            result.append(bisect.bisect_right(a_flat, val))
+    # 标量 v：使用 Rust 单值 searchsorted（O(log n) Rust 级）
+    if len(v_arr.shape) == 0:
+        return np.searchsorted(arr._array, float(v_arr.item()), side)
+    # 数组 v：使用 Rust searchsorted_axis（Rust 级并行二分查找）
+    result = np.searchsorted_axis(arr._array, v_arr._array, side)
     return ndarray(result, _dtype='int64')
 
 
@@ -10713,11 +10733,14 @@ _PREFIX_DTYPE_NAMES = {
 
 
 def _decode_buffer_bytes(buffer, dtype, count):
-    """按 dtype 把字节缓冲解码为数值序列（支持小端/大端）。"""
+    """按 dtype 把字节缓冲解码为数值序列（支持小端/大端）。
+
+    优先走 Rust from_buffer_typed（所有数值 dtype 在 Rust 侧并行解码，
+    避免 Python 层 _struct.unpack + list() 的 O(n) 开销）。
+    """
     import struct as _struct
     dt = dtype
-    # 结构化 dtype：逐记录 unpack（multiarray.unpack_array_bytes，
-    # 子数组字段按基类型逐元素解包）
+    # 结构化 dtype：逐记录 unpack（multiarray.unpack_array_bytes）
     if getattr(dt, 'names', None) is not None:
         from rsarray._core import multiarray as _ma_buf
         _is = int(getattr(dt, 'itemsize', 0) or 0)
@@ -10725,13 +10748,29 @@ def _decode_buffer_bytes(buffer, dtype, count):
         if count is not None and count >= 0:
             _n = min(_n, count)
         return _ma_buf.unpack_array_bytes(buffer, dt, _n)
-    bo = '<'  # 文件缓冲（WAV/MAT 等）默认小端；目标平台均为小端
+
+    # 尝试 Rust 路径：从_buffer_typed 接受 typestr + shape，返回 f64 数组
+    name = _resolve_dtype(dt)
+    info = _STRUCT_FOR_DTYPE.get(name) if name else None
+    bo = '<'
     if isinstance(dt, str) and dt and dt[0] in '<>=':
         bo = '<' if dt[0] == '<' else ('>' if dt[0] == '>' else '=')
-        name = _PREFIX_DTYPE_NAMES.get(dt[1:])
-    else:
-        name = _resolve_dtype(dt)
-    info = _STRUCT_FOR_DTYPE.get(name) if name else None
+    # struct 格式字符 → Rust decode_buffer_scalar 种类字符：
+    # 'b'→'b', 'B'→'u', 'h'/'i'→'i', 'H'/'I'→'u', 'q'/'l'→'i', 'Q'/'L'→'u',
+    # 'd'/'f'→'f', 'D'→'f'
+    _rust_kind = {'b': 'b', 'B': 'u', 'h': 'i', 'H': 'u', 'i': 'i', 'I': 'u',
+                  'q': 'i', 'Q': 'u', 'l': 'i', 'L': 'u',
+                  'd': 'f', 'f': 'f', 'D': 'f', 'g': 'f', 'G': 'f'}
+    if info is not None and not name.startswith('complex'):
+        char, size = info
+        n = len(buffer) // size
+        if count >= 0:
+            n = _py_min(n, count)
+        if n > 0:
+            rk = _rust_kind.get(char, char.lower())
+            typestr = bo + rk + str(size)
+            return list(np.from_buffer_typed(bytes(buffer), typestr, [n]).tolist())
+
     if info is None:
         return list(np.bytes_to_floats(buffer, count).tolist())
     char, size = info
@@ -12126,8 +12165,13 @@ def _python_shift(x1, x2, is_rshift, dt):
     b = x2 if _is_ndarray(x2) else ndarray(x2)
     w = _int_width(a.dtype) or 64
     signed = str(a.dtype).startswith('int')
-    la = _pyflat(a.tolist())
-    lb = _pyflat(b.tolist())
+    # ravel().tolist() 直接返回 flat 列表，避免 _pyflat 递归展开（O(n) Python）
+    la = a.ravel().tolist()
+    lb = b.ravel().tolist()
+    if not isinstance(la, list):
+        la = [la]
+    if not isinstance(lb, list):
+        lb = [lb]
     if len(lb) == 1 and len(la) != 1:
         lb = lb * len(la)
     m = (1 << w) - 1
